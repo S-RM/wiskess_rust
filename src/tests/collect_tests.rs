@@ -173,4 +173,56 @@ Path = uploads.json.index\n\nPath = uploads.json\nSize = 1890\n";
         assert_eq!(collect::count_uploads(listing).unwrap(), 2);
         assert!(collect::count_uploads("Path = uploads/auto/C%3A/x\n").is_err());
     }
+
+    /// Test the collection is named like a velociraptor offline collector, with a UTC time and a valid file name
+    #[test]
+    fn test_collection_name() {
+        let time = chrono::DateTime::parse_from_rfc3339("2026-12-12T09:30:05+01:00").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(collect::collection_name("DC01", &time), "Collection-DC01-2026-12-12T08_30_05Z");
+        assert_eq!(collect::collection_name(" Virtual Host ", &time), "Collection-Virtual_Host-2026-12-12T08_30_05Z");
+        assert_eq!(collect::collection_name("a\\b/c:d*e?f<g>h|i\"j", &time), "Collection-a_b_c_d_e_f_g_h_i_j-2026-12-12T08_30_05Z");
+    }
+
+    /// Test the progress of a collection is read from velociraptor's verbose output
+    #[test]
+    fn test_parse_velo_line() {
+        use collect::VeloEvent;
+        assert_eq!(
+            collect::parse_velo_line("[INFO] 2026-12-12T08:43:40Z Starting collection of Windows.Triage.Targets/SearchGlobs "),
+            Some(VeloEvent::Source("SearchGlobs".to_string()))
+        );
+        assert_eq!(
+            collect::parse_velo_line("[INFO] 2026-12-12T08:43:41Z Collected 7 rows for Windows.Triage.Targets/All_Matches_Metadata "),
+            Some(VeloEvent::Matched(7))
+        );
+        assert_eq!(
+            collect::parse_velo_line(r"[INFO] 2026-12-12T08:43:41Z Collecting file C:\Users\bob\NTUSER.DAT into /uploads/auto/C%3A/Users/bob/NTUSER.DAT (3 bytes) "),
+            Some(VeloEvent::Upload { path: r"C:\Users\bob\NTUSER.DAT".to_string(), bytes: 3 })
+        );
+        assert_eq!(
+            collect::parse_velo_line(r"[INFO] 2026-12-12T08:43:41Z Collecting file C:\Program Files\a (1).txt into /uploads/auto/C%3A/Program Files/a (1).txt (1024 bytes) "),
+            Some(VeloEvent::Upload { path: r"C:\Program Files\a (1).txt".to_string(), bytes: 1024 })
+        );
+        assert_eq!(
+            collect::parse_velo_line("[INFO] 2026-12-12T08:43:41Z Collected 7 rows for Windows.Triage.Targets/Uploads "),
+            Some(VeloEvent::UploadsDone)
+        );
+        assert_eq!(collect::parse_velo_line("[INFO] 2026-12-12T08:43:40Z Collected 1378 rows for Windows.Triage.Targets/SearchGlobs "), None);
+        assert_eq!(collect::parse_velo_line("[INFO] 2026-12-12T08:43:41Z Container hash 7e3a38"), None);
+    }
+
+    /// Test the progress counts the uploads, growing the bar if more files are uploaded than matched
+    #[test]
+    fn test_collect_progress() {
+        use collect::VeloEvent;
+        let mut progress = collect::CollectProgress::new();
+        progress.update(VeloEvent::Source("SearchGlobs".to_string()));
+        progress.update(VeloEvent::Matched(1));
+        for bytes in [10, 20] {
+            progress.update(VeloEvent::Upload { path: "C:\\x".to_string(), bytes });
+        }
+        progress.update(VeloEvent::UploadsDone);
+        assert_eq!(progress.totals(), (2, 30));
+        progress.finish();
+    }
 }

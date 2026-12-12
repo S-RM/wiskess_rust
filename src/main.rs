@@ -124,7 +124,7 @@ enum Commands {
         /// the data source: a mounted drive (i.e. E: or /mnt/windows_mount), folder, disk image (raw, dd, E01, VMDK, VHDX) or device
         #[arg(short, long)]
         data_source: String,
-        /// output folder for the collection zip (velo_collection.zip), the remapping and the log
+        /// output folder for the collection zip (Collection-<hostname>-<UTC datetime>.zip), its remapping and log
         #[arg(short, long)]
         out_path: PathBuf,
         /// drive letter the data source is collected as, i.e. the drive it was on the original host

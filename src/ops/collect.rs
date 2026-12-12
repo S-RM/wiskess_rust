@@ -12,16 +12,21 @@
 //! * folder, i.e. a Linux mount point - if it is the root of an NTFS mount with a readable device, the device
 //!   is used, otherwise the folder is read as files and the NTFS system files can't be collected.
 
-use crate::ops::file_ops::{file_exists_overwrite, log_msg, make_folders};
+use crate::ops::file_ops::{log_msg, make_folders};
 use crate::whipped::whip_velo::find_velo_bin;
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use indicatif::{HumanBytes, HumanDuration, ProgressBar, ProgressStyle};
+use regex::Regex;
 use std::env;
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The velociraptor artefact that collects the files, the successor of `Windows.KapeFiles.Targets`
 pub const TRIAGE_ARTIFACT: &str = "Windows.Triage.Targets";
@@ -33,8 +38,8 @@ pub const TRIAGE_DEFS_URL: &str = "https://triage.velocidex.com/artifacts/Veloci
 /// The targets collected by default, the same as `config/windows/collect.yaml`
 pub const DEFAULT_TARGETS: [&str; 6] = ["_KapeTriage", "_SANS_Triage", "LogFiles", "Notepad", "ServerTriage", "Exchange"];
 
-/// The name of the collection zip in the output folder
-pub const COLLECTION_ZIP: &str = "velo_collection.zip";
+/// The format of the time in the collection name, UTC and without colons so it is a valid Windows file name
+pub const COLLECTION_TIME_FMT: &str = "%Y-%m-%dT%H_%M_%SZ";
 
 /// Filesystem types of an NTFS mount on Linux: kernel ntfs3, old kernel ntfs and ntfs-3g (fuseblk)
 const NTFS_FS_TYPES: [&str; 3] = ["ntfs", "ntfs3", "fuseblk"];
@@ -171,6 +176,141 @@ pub fn default_hostname(source: &SourceKind) -> String {
         "" => "Virtual Host".to_string(),
         name => name.to_string(),
     }
+}
+
+/// collection_name gives the name of the collection, `Collection-<hostname>-<UTC datetime>`, the same as
+/// a velociraptor offline collector. Characters that can't be in a file name are replaced with `_`
+/// # Arguments
+/// * `hostname` - the hostname recorded in the collection
+/// * `time` - the time the collection started
+pub fn collection_name(hostname: &str, time: &DateTime<Utc>) -> String {
+    let safe_hostname: String = hostname
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_whitespace() || c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    format!("Collection-{safe_hostname}-{}", time.format(COLLECTION_TIME_FMT))
+}
+
+/// What velociraptor's verbose output says about the progress of a collection
+#[derive(Debug, PartialEq)]
+pub enum VeloEvent {
+    /// started collecting a source of the artefact
+    Source(String),
+    /// the number of files matched by the targets, which are then uploaded
+    Matched(u64),
+    /// a file is being uploaded into the zip
+    Upload { path: String, bytes: u64 },
+    /// all files are uploaded, the zip is being written
+    UploadsDone,
+}
+
+/// parse_velo_line gets the progress of a collection from a line of velociraptor's verbose output
+pub fn parse_velo_line(line: &str) -> Option<VeloEvent> {
+    static UPLOAD: OnceLock<Regex> = OnceLock::new();
+    static COLLECTED: OnceLock<Regex> = OnceLock::new();
+    static SOURCE: OnceLock<Regex> = OnceLock::new();
+    let upload = UPLOAD.get_or_init(|| Regex::new(r"Collecting file (.+) into .+ \((\d+) bytes\)").unwrap());
+    let collected = COLLECTED.get_or_init(|| Regex::new(r"Collected (\d+) rows for [^/\s]+/(\S+)").unwrap());
+    let source = SOURCE.get_or_init(|| Regex::new(r"Starting collection of [^/\s]+/(\S+)").unwrap());
+
+    if let Some(caps) = upload.captures(line) {
+        return Some(VeloEvent::Upload { path: caps[1].to_string(), bytes: caps[2].parse().unwrap_or(0) });
+    }
+    if let Some(caps) = collected.captures(line) {
+        return match &caps[2] {
+            "All_Matches_Metadata" => Some(VeloEvent::Matched(caps[1].parse().unwrap_or(0))),
+            "Uploads" => Some(VeloEvent::UploadsDone),
+            _ => None,
+        };
+    }
+    source.captures(line).map(|caps| VeloEvent::Source(caps[1].to_string()))
+}
+
+/// CollectProgress shows the progress of a collection: searching for files, then a bar of the files
+/// uploaded out of those matched, then writing the zip
+pub struct CollectProgress {
+    pb: ProgressBar,
+    files: u64,
+    bytes: u64,
+    searching: bool,
+}
+
+impl CollectProgress {
+    pub fn new() -> Self {
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(Self::spinner_style());
+        pb.enable_steady_tick(Duration::from_millis(120));
+        pb.set_message("Searching for files to collect...");
+        CollectProgress { pb, files: 0, bytes: 0, searching: true }
+    }
+
+    fn spinner_style() -> ProgressStyle {
+        ProgressStyle::with_template("[{elapsed_precise}] {spinner:.magenta} {msg}").unwrap()
+    }
+
+    fn bar_style() -> ProgressStyle {
+        ProgressStyle::with_template("[{elapsed_precise}] [{bar:40.magenta/blue}] {pos}/{len} files {msg}")
+            .unwrap()
+            .progress_chars("=> ")
+    }
+
+    /// show_bar changes the spinner to a bar of the files uploaded
+    fn show_bar(&mut self, len: u64) {
+        if self.searching {
+            self.searching = false;
+            self.pb.set_style(Self::bar_style());
+            self.pb.set_message("");
+        }
+        self.pb.set_length(len);
+    }
+
+    /// files and bytes uploaded so far
+    pub fn totals(&self) -> (u64, u64) {
+        (self.files, self.bytes)
+    }
+
+    pub fn update(&mut self, event: VeloEvent) {
+        match event {
+            VeloEvent::Source(name) => if self.searching {
+                self.pb.set_message(format!("Searching for files to collect... ({name})"));
+            },
+            VeloEvent::Matched(count) => self.show_bar(count.max(self.files)),
+            VeloEvent::Upload { path, bytes } => {
+                self.files += 1;
+                self.bytes += bytes;
+                // the matches are an estimate, as signed binaries are dropped and adaptive targets added
+                let len = self.pb.length().unwrap_or(0).max(self.files);
+                self.show_bar(len);
+                self.pb.set_position(self.files);
+                self.pb.set_message(format!("{} | {}", HumanBytes(self.bytes), tail_chars(&path, 60)));
+            },
+            VeloEvent::UploadsDone => {
+                self.searching = false;
+                self.pb.set_style(Self::spinner_style());
+                self.pb.set_message(format!("Writing the zip, {} files ({})...", self.files, HumanBytes(self.bytes)));
+            },
+        }
+    }
+
+    /// finish removes the progress from the terminal, so the next message is on its own line
+    pub fn finish(&self) {
+        self.pb.finish_and_clear();
+    }
+}
+
+/// tail_chars keeps the end of a long path, which has the file name
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - (max - 3)).collect();
+    format!("...{tail}")
 }
 
 /// remap_drive_letter changes the drive velociraptor's dead disk remapping mounts the source on, from `C:`
@@ -310,6 +450,66 @@ fn run_velo(velo_bin: &Path, args: &[String], log: &Path) -> Result<()> {
     Ok(())
 }
 
+/// read_lines sends each line of the pipe to the channel, without failing on bytes that aren't UTF-8
+fn read_lines(pipe: impl Read + Send + 'static, tx: mpsc::Sender<String>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        while let Ok(read) = reader.read_until(b'\n', &mut buf) {
+            if read == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+            if tx.send(line).is_err() {
+                break;
+            }
+            buf.clear();
+        }
+    })
+}
+
+/// run_velo_progress runs the velociraptor collection, showing its progress and writing its output to the log
+fn run_velo_progress(velo_bin: &Path, args: &[String], log: &Path) -> Result<(u64, u64)> {
+    let mut log_file = OpenOptions::new().append(true).create(true).open(log)?;
+    writeln!(log_file, "Running: {} {}", velo_bin.display(), args.join(" "))?;
+    let mut child = Command::new(velo_bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("unable to run velociraptor at {}", velo_bin.display()))?;
+
+    let (tx, rx) = mpsc::channel();
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(read_lines(stdout, tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(read_lines(stderr, tx.clone()));
+    }
+    drop(tx);
+
+    let started = Instant::now();
+    let mut progress = CollectProgress::new();
+    for line in rx {
+        let _ = writeln!(log_file, "{line}");
+        if let Some(event) = parse_velo_line(&line) {
+            progress.update(event);
+        }
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let status = child.wait()?;
+    progress.finish();
+    let (files, bytes) = progress.totals();
+    if !status.success() {
+        bail!("velociraptor exited with {status} after collecting {files} files, see the log {}", log.display());
+    }
+    print_log(&format!("[ ] Velociraptor collected {files} files ({}) in {}", HumanBytes(bytes), HumanDuration(started.elapsed())), log);
+    Ok((files, bytes))
+}
+
 /// ensure_triage_defs gets the folder of the triage artefact definitions, downloading them if needed
 /// # Arguments
 /// * `tool_path` - the wiskess tools folder
@@ -400,17 +600,28 @@ pub fn count_uploads(listing: &str) -> Result<usize> {
 /// run_collect takes a velociraptor triage collection of the data source
 pub fn run_collect(args: CollectArgs) -> Result<PathBuf> {
     let letter = normalise_drive_letter(&args.drive_letter)?;
-    make_folders(&args.out_path);
     let start = Utc::now();
-    let log = args.out_path.join(format!("collect_{}.log", start.format("%Y-%m-%dT%H%M%S")));
-    print_log(&format!("[ ] Collect started at {} UTC, log: {}", start.format("%Y-%m-%dT%H:%M:%S"), log.display()), &log);
-
     let mounts = if env::consts::OS == "linux" {
         fs::read_to_string("/proc/self/mounts").unwrap_or_default()
     } else {
         String::new()
     };
     let source = classify_source(&args.data_source, env::consts::OS, &mounts)?;
+    let hostname = match args.hostname.trim() {
+        "" => default_hostname(&source),
+        hostname => hostname.to_string(),
+    };
+
+    // the zip, remapping and log share the name, so collections in the same folder don't overwrite each other
+    make_folders(&args.out_path);
+    let name = collection_name(&hostname, &start);
+    let out_zip = args.out_path.join(format!("{name}.zip"));
+    let remap = args.out_path.join(format!("{name}.remap.yaml"));
+    let log = args.out_path.join(format!("{name}.log"));
+    if out_zip.exists() {
+        bail!("not overwriting the collection {}", out_zip.display());
+    }
+    print_log(&format!("[ ] Collect started at {} UTC, log: {}", start.format("%Y-%m-%dT%H:%M:%SZ"), log.display()), &log);
     match &source {
         SourceKind::Image(path) => print_log(&format!("[ ] Reading {} with velociraptor's NTFS parser", path.display()), &log),
         SourceKind::WinDrive(drive) => print_log(&format!(r"[ ] Reading drive {drive} with the raw NTFS accessor \\.\{drive}"), &log),
@@ -419,10 +630,6 @@ pub fn run_collect(args: CollectArgs) -> Result<PathBuf> {
             &log
         ),
     }
-    let hostname = match args.hostname.trim() {
-        "" => default_hostname(&source),
-        hostname => hostname.to_string(),
-    };
 
     let velo_bin = find_velo_bin(&args.tool_path).with_context(|| format!(
         "no velociraptor binary was found in {} or on the path, please run wiskess setup", args.tool_path.display()
@@ -432,24 +639,18 @@ pub fn run_collect(args: CollectArgs) -> Result<PathBuf> {
         None => ensure_triage_defs(&args.tool_path, &log)?,
     };
 
-    let remap = args.out_path.join("velo_remap.yaml");
     make_remap(&source, &velo_bin, &remap, &letter, &hostname, &log)?;
     print_log(&format!("[ ] Remapped the data source to {letter}, with hostname '{hostname}': {}", remap.display()), &log);
 
-    let out_zip = args.out_path.join(COLLECTION_ZIP);
-    file_exists_overwrite(&out_zip, args.silent);
-    if out_zip.exists() {
-        bail!("not overwriting the collection {}", out_zip.display());
-    }
     print_log(&format!("[ ] Collecting {TRIAGE_ARTIFACT} targets {} to {}", args.targets.join(","), out_zip.display()), &log);
     let collect_args = collect_cmd_args(&remap, &definitions, &out_zip, &args.targets, &letter);
-    run_velo(&velo_bin, &collect_args, &log)?;
+    run_velo_progress(&velo_bin, &collect_args, &log)?;
 
     let uploads = check_collection(&out_zip, &log)?;
     let end = Utc::now();
     print_log(&format!(
         "[+] Collected {uploads} uploaded files to {} at {} UTC, taking {} seconds",
-        out_zip.display(), end.format("%Y-%m-%dT%H:%M:%S"), (end - start).num_seconds()
+        out_zip.display(), end.format("%Y-%m-%dT%H:%M:%SZ"), (end - start).num_seconds()
     ), &log);
     Ok(out_zip)
 }

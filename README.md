@@ -211,7 +211,7 @@ How the data source is read:
 
 The `Windows.Triage.Targets` artefact isn't built into Velociraptor from v0.75, so it is downloaded from https://triage.velocidex.com to `tools/velociraptor/artifacts` on first use. Use `--definitions` to point to a folder with `Windows.Triage.Targets.yaml` when offline.
 
-The output folder has `velo_collection.zip`, the remapping `velo_remap.yaml` and the log `collect_<UTC time>.log`.
+The collection is named like a Velociraptor offline collector, `Collection-<hostname>-<UTC datetime>.zip`, i.e. `Collection-DC01-2026-12-12T09_30_00Z.zip`. The remapping (`.remap.yaml`) and log (`.log`) have the same name in the output folder. A progress bar shows the files collected out of those matched by the targets, which is an estimate as signed executables are dropped and adaptive targets added.
 
 ```
     ./wiskess_rust.exe collect --data-source E: --out-path "Z:\Project\DC01"
