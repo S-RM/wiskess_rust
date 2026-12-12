@@ -152,10 +152,16 @@ pub fn classify_source(data_source: &str, os: &str, mounts: &str) -> Result<Sour
     if !path.exists() {
         bail!("the data source doesn't exist: {data_source}");
     }
+    // velociraptor reads the path, so keep it absolute but not canonical on Windows, which adds the `\\?\` prefix
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if !path.is_dir() {
-        return Ok(SourceKind::Image(path.to_path_buf()));
+        return Ok(SourceKind::Image(absolute));
     }
-    let dir = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // the mount points in /proc/self/mounts are canonical, so resolve any symlinks to match them
+    let dir = match os {
+        "linux" => path.canonicalize().unwrap_or(absolute),
+        _ => absolute,
+    };
     match mount_device(mounts, &dir) {
         // the device needs to be readable, i.e. running as root
         Some(device) if File::open(&device).is_ok() => Ok(SourceKind::Image(device)),

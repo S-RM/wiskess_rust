@@ -70,6 +70,16 @@ C:\\134 /mnt/c 9p rw 0 0
 
         assert!(collect::classify_source(temp_dir.path().join("missing.vmdk").to_str().unwrap(), "linux", "").is_err());
 
+        // on windows the folder isn't canonicalised, which would add the `\\?\` prefix velociraptor can't read
+        #[cfg(unix)]
+        {
+            let link = temp_dir.path().join("link");
+            std::os::unix::fs::symlink(&mount, &link).unwrap();
+            let link_str = link.to_str().unwrap();
+            assert_eq!(collect::classify_source(link_str, "windows", "").unwrap(), SourceKind::Directory(link.clone()));
+            assert_eq!(collect::classify_source(link_str, "linux", "").unwrap(), SourceKind::Directory(mount.clone()));
+        }
+
         // drive letters are only a drive on windows
         assert_eq!(collect::classify_source("E:", "windows", "").unwrap(), SourceKind::WinDrive("E:".to_string()));
         assert!(collect::classify_source("E:", "linux", "").is_err());
