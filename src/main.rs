@@ -1,5 +1,5 @@
 use wiskess_rust::configs::config;
-use wiskess_rust::ops::{file_ops, wiskess};
+use wiskess_rust::ops::{collect, file_ops, wiskess};
 use wiskess_rust::init::{scripts, setup};
 use wiskess_rust::webs::web;
 use wiskess_rust::whipped::whip_main;
@@ -118,6 +118,27 @@ enum Commands {
         /// Known host restoration/rebuild date (ISO, e.g. 2026-05-19). 
         #[arg(long)]
         restoration_date: Option<String>,
+    },
+    /// take a velociraptor triage collection (zip) of a mounted drive, folder or disk image, remapped to a drive letter
+    Collect {
+        /// the data source: a mounted drive (i.e. E: or /mnt/windows_mount), folder, disk image (raw, dd, E01, VMDK, VHDX) or device
+        #[arg(short, long)]
+        data_source: String,
+        /// output folder for the collection zip (Collection-<hostname>-<UTC datetime>.zip), its remapping and log
+        #[arg(short, long)]
+        out_path: PathBuf,
+        /// drive letter the data source is collected as, i.e. the drive it was on the original host
+        #[arg(long, default_value = "C:")]
+        drive_letter: String,
+        /// hostname recorded in the collection, default is the name of the data source
+        #[arg(long, default_value = "")]
+        hostname: String,
+        /// comma separated velociraptor Windows.Triage.Targets targets to collect
+        #[arg(long, value_delimiter = ',', default_values_t = collect::DEFAULT_TARGETS.map(String::from))]
+        targets: Vec<String>,
+        /// folder of velociraptor artefact definitions with Windows.Triage.Targets.yaml, default downloads them to the tools folder
+        #[arg(long)]
+        definitions: Option<PathBuf>,
     },
     OldWhip {
         /// config file of the binaries to run as processors
@@ -303,6 +324,32 @@ fn main() {
                 restoration_date
             };
             wiskess::start_wiskess(args, &config, &artefacts_config, &data_source);
+        },
+        Commands::Collect {
+            data_source,
+            out_path,
+            drive_letter,
+            hostname,
+            targets,
+            definitions,
+        } => {
+            let args = collect::CollectArgs {
+                data_source,
+                out_path,
+                drive_letter,
+                hostname,
+                targets,
+                definitions,
+                tool_path,
+                silent,
+            };
+            match collect::run_collect(args) {
+                std::result::Result::Ok(out_zip) => println!("[+] Collection saved to: {}", out_zip.display()),
+                Err(e) => {
+                    println!("[!] Unable to take the collection. Error: {e:#}");
+                    exit(1)
+                }
+            }
         },
         Commands::OldWhip {
             config,

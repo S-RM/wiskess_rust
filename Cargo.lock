@@ -3600,7 +3600,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wiskess_rust"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "actix-multipart",
  "actix-web",
@@ -3611,11 +3611,13 @@ dependencies = [
  "chrono",
  "clap",
  "console",
+ "crc32fast",
  "csv",
  "ctrlc",
  "env_logger",
  "execute",
  "figrs",
+ "flate2",
  "forensic-rs",
  "frnsc-prefetch",
  "fs_extra",

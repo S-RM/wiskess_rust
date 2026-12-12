@@ -29,3 +29,6 @@ pub mod github_token_tests;
 pub mod timeline_parser_tests;
 #[cfg(test)]
 pub mod regripper_patch_tests;
+
+#[cfg(test)]
+pub mod collect_tests;

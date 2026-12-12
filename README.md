@@ -201,6 +201,24 @@ Minimum arguments required to collect artefacts from E:, with a quick triage of 
 
 ```
 
+# Collect `wiskess_rust.exe collect`
+Takes a Velociraptor triage collection of a mounted drive, folder or disk image, using the `Windows.Triage.Targets` artefact (the successor of `Windows.KapeFiles.Targets`). The data source is remapped with a Velociraptor dead disk remapping, so it is collected as a Windows host with the drive on `--drive-letter` (default `C:`). The zip is therefore the same layout as a live Velociraptor collection, i.e. `uploads/auto/C%3A/...` and `uploads/ntfs/%5C%5C.%5CC%3A/...`, which `whipped` and `wiskess` can process.
+
+How the data source is read:
+* Disk image (raw/dd/img, E01, VMDK, VHDX), partition image or block device: Velociraptor's own NTFS parser finds the Windows partition, so no mounting is needed and the NTFS system files ($MFT, $LogFile, $UsnJrnl:$J) are collected. Ex01, VDI, qcow2 and dynamic VHD aren't supported, mount them first.
+* Windows drive letter, i.e. `E:`: read with the raw NTFS accessor `\\.\E:`, so the NTFS system files are collected.
+* Linux mount point: the NTFS device it is mounted from is used, if readable (run as root). Otherwise, or for any other folder, the files are read through the folder and the NTFS system files can't be collected.
+
+The `Windows.Triage.Targets` artefact isn't built into Velociraptor from v0.75, so it is downloaded from https://triage.velocidex.com to `tools/velociraptor/artifacts` on first use. Use `--definitions` to point to a folder with `Windows.Triage.Targets.yaml` when offline.
+
+The collection is named like a Velociraptor offline collector, `Collection-<hostname>-<UTC datetime>.zip`, i.e. `Collection-DC01-2026-12-12T09_30_00Z.zip`. The remapping (`.remap.yaml`) and log (`.log`) have the same name in the output folder. A progress bar shows the files collected out of those matched by the targets, which is an estimate as signed executables are dropped and adaptive targets added.
+
+```
+    ./wiskess_rust.exe collect --data-source E: --out-path "Z:\Project\DC01"
+    ./wiskess_rust collect --data-source /cases/DC01.E01 --out-path ./exports/DC01 --hostname DC01
+    ./wiskess_rust collect --data-source /mnt/windows_mount --out-path ./exports/WS02 --targets _KapeTriage,LogFiles
+```
+
 # TODO
 
 The WISKESS project has several areas of development including bug fixes, performance enhancements and capability improvements. Here's a short list of those for your understanding of the known issues, potential and roadmap.
