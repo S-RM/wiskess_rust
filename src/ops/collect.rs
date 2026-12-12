@@ -676,8 +676,9 @@ fn make_remap(source: &SourceKind, velo_bin: &Path, remap: &Path, letter: &str, 
     Ok(())
 }
 
-/// check_collection confirms the zip is a velociraptor collection and counts the files uploaded
-fn check_collection(out_zip: &Path, log: &Path) -> Result<usize> {
+/// check_collection confirms the zip is a velociraptor collection and counts the files uploaded,
+/// None if 7z isn't available to list it
+fn check_collection(out_zip: &Path, log: &Path) -> Result<Option<usize>> {
     let size = fs::metadata(out_zip).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
         bail!("the collection zip is missing or empty: {}", out_zip.display());
@@ -685,11 +686,12 @@ fn check_collection(out_zip: &Path, log: &Path) -> Result<usize> {
     let output = match Command::new("7z").args(["l", "-ba", "-slt", out_zip.to_str().unwrap_or_default()]).output() {
         Ok(output) => output,
         Err(error) => {
-            print_log(&format!("[!] Unable to list the collection with 7z, so not checked: {error}"), log);
-            return Ok(0);
+            print_log(&format!("[!] Unable to list the collection with 7z, so its contents weren't checked: {error}"), log);
+            return Ok(None);
         }
     };
     count_uploads(&String::from_utf8_lossy(&output.stdout))
+        .map(Some)
         .with_context(|| format!("the zip doesn't have the velociraptor uploads metadata: {}", out_zip.display()))
 }
 
@@ -752,9 +754,10 @@ pub fn run_collect(args: CollectArgs) -> Result<PathBuf> {
 
     print_log(&format!("[ ] Collecting {TRIAGE_ARTIFACT} targets {} to {}", args.targets.join(","), out_zip.display()), &log);
     let collect_args = collect_cmd_args(&remap, &definitions, &out_zip, &args.targets, &letter);
-    run_velo_progress(&velo_bin, &collect_args, &log)?;
+    let (velo_files, _) = run_velo_progress(&velo_bin, &collect_args, &log)?;
 
-    let uploads = check_collection(&out_zip, &log)?;
+    // the files in the zip, or the files velociraptor said it collected if the zip couldn't be listed
+    let uploads = check_collection(&out_zip, &log)?.unwrap_or(velo_files as usize);
     let end = Utc::now();
     print_log(&format!(
         "[+] Collected {uploads} uploaded files to {} at {} UTC, taking {} seconds",
