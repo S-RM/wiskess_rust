@@ -21,7 +21,7 @@ use indicatif::{HumanBytes, HumanDuration, ProgressBar, ProgressStyle};
 use regex::Regex;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, OnceLock};
@@ -510,33 +510,135 @@ fn run_velo_progress(velo_bin: &Path, args: &[String], log: &Path) -> Result<(u6
     Ok((files, bytes))
 }
 
+/// le_u16 reads a little endian u16 at the offset of the zip
+fn le_u16(data: &[u8], offset: usize) -> Result<u16> {
+    data.get(offset..offset + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .context("the zip is truncated")
+}
+
+/// le_u32 reads a little endian u32 at the offset of the zip
+fn le_u32(data: &[u8], offset: usize) -> Result<u32> {
+    data.get(offset..offset + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .context("the zip is truncated")
+}
+
+/// extract_zip_yaml extracts the yaml files of a zip to the folder, reading the zip's central directory.
+/// Only the file name of each entry is used, so nothing is written outside the folder.
+/// # Arguments
+/// * `data` - the zip
+/// * `dest` - the folder the yaml files are extracted to
+pub fn extract_zip_yaml(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    const EOCD_SIG: u32 = 0x06054b50;
+    const CENTRAL_SIG: u32 = 0x02014b50;
+    const LOCAL_SIG: u32 = 0x04034b50;
+    if le_u32(data, 0).ok() != Some(LOCAL_SIG) {
+        bail!("not a zip file");
+    }
+    // the end of central directory record is in the last 22 bytes + up to 64KB of comment
+    let search_from = data.len().saturating_sub(22 + 65535);
+    let eocd = (search_from..data.len().saturating_sub(21))
+        .rev()
+        .find(|&i| le_u32(data, i).ok() == Some(EOCD_SIG))
+        .context("the zip has no central directory")?;
+    let entries = le_u16(data, eocd + 10)? as usize;
+    let mut offset = le_u32(data, eocd + 16)? as usize;
+
+    let mut extracted = Vec::new();
+    for _ in 0..entries {
+        if le_u32(data, offset)? != CENTRAL_SIG {
+            bail!("the zip's central directory is corrupt");
+        }
+        let method = le_u16(data, offset + 10)?;
+        let crc = le_u32(data, offset + 16)?;
+        let comp_size = le_u32(data, offset + 20)? as usize;
+        let size = le_u32(data, offset + 24)? as usize;
+        let name_len = le_u16(data, offset + 28)? as usize;
+        let extra_len = le_u16(data, offset + 30)? as usize;
+        let comment_len = le_u16(data, offset + 32)? as usize;
+        let local = le_u32(data, offset + 42)? as usize;
+        let name_bytes = data.get(offset + 46..offset + 46 + name_len).context("the zip is truncated")?;
+        let name = String::from_utf8_lossy(name_bytes).to_string();
+        offset += 46 + name_len + extra_len + comment_len;
+
+        let file_name = Path::new(&name.replace('\\', "/"))
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !file_name.to_lowercase().ends_with(".yaml") {
+            continue;
+        }
+        if le_u32(data, local)? != LOCAL_SIG {
+            bail!("the zip entry {name} is corrupt");
+        }
+        let data_start = local + 30 + le_u16(data, local + 26)? as usize + le_u16(data, local + 28)? as usize;
+        let compressed = data.get(data_start..data_start + comp_size).context("the zip is truncated")?;
+        let content = match method {
+            0 => compressed.to_vec(),
+            8 => {
+                let mut content = Vec::with_capacity(size);
+                flate2::read::DeflateDecoder::new(compressed).read_to_end(&mut content)?;
+                content
+            },
+            _ => bail!("the zip entry {name} uses unsupported compression method {method}"),
+        };
+        if content.len() != size || crc32fast::hash(&content) != crc {
+            bail!("the zip entry {name} failed its size or CRC check");
+        }
+        let out_file = dest.join(&file_name);
+        fs::write(&out_file, content)?;
+        extracted.push(out_file);
+    }
+    Ok(extracted)
+}
+
+/// describe_download says what was downloaded, to help when it isn't the zip, i.e. a proxy's block page
+fn describe_download(data: &[u8], content_type: &str) -> String {
+    let start: String = String::from_utf8_lossy(&data[..data.len().min(200)])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{} bytes of content type '{content_type}', starting: {}", data.len(), start.trim())
+}
+
 /// ensure_triage_defs gets the folder of the triage artefact definitions, downloading them if needed
 /// # Arguments
 /// * `tool_path` - the wiskess tools folder
 /// * `log` - the log file
 pub fn ensure_triage_defs(tool_path: &Path, log: &Path) -> Result<PathBuf> {
     let defs = tool_path.join("velociraptor").join("artifacts");
-    if defs.join(format!("{TRIAGE_ARTIFACT}.yaml")).is_file() {
+    let artifact_file = defs.join(format!("{TRIAGE_ARTIFACT}.yaml"));
+    if artifact_file.is_file() {
         return Ok(defs);
     }
     make_folders(&defs);
     print_log(&format!("[ ] Downloading the velociraptor triage artefacts from {TRIAGE_DEFS_URL}"), log);
-    let defs_zip = defs.join("Velociraptor_Triage.zip");
+    let manual_fix = format!(
+        "download {TRIAGE_DEFS_URL} in a browser, extract {TRIAGE_ARTIFACT}.yaml to {} (or another folder and pass it with --definitions) and run collect again",
+        defs.display()
+    );
     let response = ureq::get(TRIAGE_DEFS_URL)
         .header("User-Agent", "wiskess")
         .call()
-        .context("unable to download the velociraptor triage artefacts")?;
-    let mut out = File::create(&defs_zip)?;
-    io::copy(&mut response.into_body().into_reader(), &mut out)?;
+        .with_context(|| format!("unable to download the velociraptor triage artefacts, {manual_fix}"))?;
+    let content_type = response.headers().get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut data = Vec::new();
+    response.into_body().into_reader().read_to_end(&mut data)?;
+    log_msg(log, format!("Downloaded {} bytes of content type '{content_type}'", data.len()));
 
-    let out_flag = format!("-o{}", defs.display());
-    let output = Command::new("7z")
-        .args(["x", "-y", out_flag.as_str(), defs_zip.to_str().unwrap_or_default()])
-        .output()
-        .context("unable to run 7z to extract the velociraptor triage artefacts")?;
-    log_msg(log, String::from_utf8_lossy(&output.stdout).to_string());
-    if !defs.join(format!("{TRIAGE_ARTIFACT}.yaml")).is_file() {
-        bail!("{TRIAGE_ARTIFACT}.yaml was not in {}", defs_zip.display());
+    let extracted = extract_zip_yaml(&data, &defs).with_context(|| format!(
+        "the download was not the velociraptor triage artefacts zip ({}), {manual_fix}",
+        describe_download(&data, &content_type)
+    ))?;
+    for file in &extracted {
+        log_msg(log, format!("Extracted {}", file.display()));
+    }
+    if !artifact_file.is_file() {
+        bail!("{TRIAGE_ARTIFACT}.yaml was not in the download from {TRIAGE_DEFS_URL}, {manual_fix}");
     }
     Ok(defs)
 }

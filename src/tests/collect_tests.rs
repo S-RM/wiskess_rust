@@ -225,4 +225,95 @@ Path = uploads.json.index\n\nPath = uploads.json\nSize = 1890\n";
         assert_eq!(progress.totals(), (2, 30));
         progress.finish();
     }
+
+    /// make_zip builds a zip of (name, content, deflate) entries, like the zip CLI
+    fn make_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        for (name, content, deflate) in entries {
+            let data = if *deflate {
+                let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(content).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                content.to_vec()
+            };
+            let method: u16 = if *deflate { 8 } else { 0 };
+            let crc = crc32fast::hash(content);
+            let offset = zip.len() as u32;
+            zip.extend(0x04034b50u32.to_le_bytes());
+            zip.extend([20u8, 0, 0, 0]);
+            zip.extend(method.to_le_bytes());
+            zip.extend([0u8; 4]);
+            zip.extend(crc.to_le_bytes());
+            zip.extend((data.len() as u32).to_le_bytes());
+            zip.extend((content.len() as u32).to_le_bytes());
+            zip.extend((name.len() as u16).to_le_bytes());
+            zip.extend(0u16.to_le_bytes());
+            zip.extend(name.as_bytes());
+            zip.extend(&data);
+
+            central.extend(0x02014b50u32.to_le_bytes());
+            central.extend([20u8, 0, 20, 0, 0, 0]);
+            central.extend(method.to_le_bytes());
+            central.extend([0u8; 4]);
+            central.extend(crc.to_le_bytes());
+            central.extend((data.len() as u32).to_le_bytes());
+            central.extend((content.len() as u32).to_le_bytes());
+            central.extend((name.len() as u16).to_le_bytes());
+            central.extend([0u8; 12]);
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let central_offset = zip.len() as u32;
+        zip.extend(&central);
+        zip.extend(0x06054b50u32.to_le_bytes());
+        zip.extend([0u8; 4]);
+        zip.extend((entries.len() as u16).to_le_bytes());
+        zip.extend((entries.len() as u16).to_le_bytes());
+        zip.extend((central.len() as u32).to_le_bytes());
+        zip.extend(central_offset.to_le_bytes());
+        zip.extend(0u16.to_le_bytes());
+        zip
+    }
+
+    /// Test the yaml files of a zip are extracted, both deflated and stored, into the folder only
+    #[test]
+    fn test_extract_zip_yaml() {
+        let temp_dir = TempDir::new().unwrap();
+        let artifact = b"name: Windows.Triage.Targets\nsources: []\n".repeat(50);
+        let zip = make_zip(&[
+            ("Windows.Triage.Targets.yaml", &artifact, true),
+            ("Linux.Triage.UAC.yaml", b"name: Linux.Triage.UAC\n", false),
+            ("README.md", b"not an artefact", true),
+            ("../escape/Evil.yaml", b"name: Evil\n", true),
+        ]);
+        let extracted = collect::extract_zip_yaml(&zip, temp_dir.path()).unwrap();
+        assert_eq!(extracted.len(), 3);
+        assert_eq!(fs::read(temp_dir.path().join("Windows.Triage.Targets.yaml")).unwrap(), artifact);
+        assert_eq!(fs::read_to_string(temp_dir.path().join("Linux.Triage.UAC.yaml")).unwrap(), "name: Linux.Triage.UAC\n");
+        assert!(!temp_dir.path().join("README.md").exists());
+        // the path of the entry is dropped, so nothing is written outside the folder
+        assert!(temp_dir.path().join("Evil.yaml").is_file());
+        assert!(!temp_dir.path().parent().unwrap().join("escape").exists());
+    }
+
+    /// Test a download that isn't a zip, i.e. a proxy's block page, or a corrupt zip is refused
+    #[test]
+    fn test_extract_zip_yaml_refuses_bad_downloads() {
+        let temp_dir = TempDir::new().unwrap();
+        let html = b"<html><body>Access to this site is blocked</body></html>";
+        assert!(collect::extract_zip_yaml(html, temp_dir.path()).is_err());
+        assert!(collect::extract_zip_yaml(b"", temp_dir.path()).is_err());
+
+        let mut zip = make_zip(&[("Windows.Triage.Targets.yaml", b"name: Windows.Triage.Targets\n", false)]);
+        // corrupt the stored content, so the CRC check fails
+        zip[30 + "Windows.Triage.Targets.yaml".len()] ^= 0xff;
+        assert!(collect::extract_zip_yaml(&zip, temp_dir.path()).is_err());
+        assert!(!temp_dir.path().join("Windows.Triage.Targets.yaml").exists());
+
+        let zip = make_zip(&[("Windows.Triage.Targets.yaml", b"name: Windows.Triage.Targets\n", false)]);
+        assert!(collect::extract_zip_yaml(&zip[..zip.len() - 10], temp_dir.path()).is_err());
+    }
 }
