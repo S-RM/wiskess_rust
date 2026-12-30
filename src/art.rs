@@ -1,6 +1,6 @@
 pub mod paths {
-    use std::{env, fs, path::Path, collections::HashMap};
-    use glob::{glob_with, MatchOptions};
+    use std::{env, fs, path::{Component, Path, PathBuf}, collections::HashMap};
+    use glob::{glob_with, MatchOptions, Pattern};
     use inquire::Text;
     use regex::Regex;
     use rayon::prelude::*;
@@ -67,18 +67,8 @@ pub mod paths {
         };
 
         let dest_dir = Path::new(&main_args.out_path).join("PSReadLine");
-        let opts = MatchOptions { case_sensitive: false, ..Default::default() };
-
-        let entries = match glob_with(&pattern, opts) {
-            Ok(e) => e,
-            Err(e) => {
-                file_ops::log_msg(&main_args.out_log, format!("[!] Bad consolehost glob {pattern}: {e}"));
-                return;
-            }
-        };
-
         let mut made_dir = false;
-        for entry in entries.flatten() {
+        for entry in glob_any_case(&pattern) {
             if !entry.is_file() {
                 continue;
             }
@@ -291,11 +281,11 @@ pub mod paths {
                     art_name.to_string(),
                     resolved.display().to_string()
                 );
-            } else if is_glob_path(path_str) {
+            } else if let Some(found) = glob_any_case(path_str).first() {
                 // add path to hash
                 art_paths.insert(
                     art_name.to_string(),
-                    path_arg.display().to_string()
+                    wildcard_real_case(path_str, found)
                 );
             }
         }
@@ -326,23 +316,55 @@ pub mod paths {
         Some(resolved)
     }
 
-    fn is_glob_path(path_str: &String) -> bool {
-        // Get path from glob based path, matched case-insensitively
-        let opts = MatchOptions { case_sensitive: false, ..Default::default() };
-        let entries = match glob_with(path_str, opts) {
-            Ok(entries) => entries,
-            Err(e) => {
-                println!("{:?}", e);
-                return false;
-            }
+    fn is_wildcard(part: &str) -> bool {
+        part.contains(['*', '?'])
+    }
+
+    /// Every path matching a wildcard path, whatever the case of its names. glob's own
+    /// case-insensitive option only covers the parts with a wildcard: a plain name is looked
+    /// up as written, so on Linux `Users/*/PSReadline` misses a folder called PSReadLine.
+    pub fn glob_any_case(path_str: &str) -> Vec<PathBuf> {
+        let parts: Vec<Component> = Path::new(path_str).components().collect();
+        let Some(first) = parts.iter().position(|c| is_wildcard(&c.as_os_str().to_string_lossy())) else {
+            return vec![];
         };
-        // Don't bail on the first Err
-        for entry in entries {
-            match entry {
-                Ok(_) => return true,
-                Err(e) => println!("{:?}", e),
+        // the folders before the first wildcard are names, even if they hold a [ or ]
+        let Some(base) = find_case_insensitive(&parts[..first].iter().collect::<PathBuf>()) else {
+            return vec![];
+        };
+        let mut pattern = PathBuf::from(Pattern::escape(&base.to_string_lossy()));
+        for part in &parts[first..] {
+            let part = part.as_os_str().to_string_lossy();
+            // [P]SReadLine is a pattern, so glob lists the folder and compares without case
+            pattern.push(match part.chars().next() {
+                Some(c) if c.is_alphabetic() && !is_wildcard(&part) => format!("[{c}]{}", &part[c.len_utf8()..]),
+                _ => part.to_string(),
+            });
+        }
+        let opts = MatchOptions { case_sensitive: false, ..Default::default() };
+        match glob_with(&pattern.to_string_lossy(), opts) {
+            // Don't bail on the first Err
+            Ok(entries) => entries.filter_map(|e| e.map_err(|e| println!("{e:?}")).ok()).collect(),
+            Err(e) => {
+                println!("{e:?}");
+                vec![]
             }
         }
-        false
+    }
+
+    /// The wildcard path with its plain names spelt as they are on disk, since the tools given
+    /// the path match its case.
+    fn wildcard_real_case(path_str: &str, found: &Path) -> String {
+        let parts: Vec<Component> = Path::new(path_str).components().collect();
+        let real: Vec<Component> = found.components().collect();
+        // ** can match any number of folders, so the names don't line up
+        if parts.len() != real.len() {
+            return path_str.to_string();
+        }
+        let path: PathBuf = parts.iter().zip(&real)
+            .map(|(p, r)| if is_wildcard(&p.as_os_str().to_string_lossy()) { p } else { r })
+            .collect();
+        let end = path_str.chars().last().filter(|c| std::path::is_separator(*c));
+        format!("{}{}", path.display(), end.map(String::from).unwrap_or_default())
     }
 }
