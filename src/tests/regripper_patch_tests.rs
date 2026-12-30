@@ -2,7 +2,7 @@
 mod tests {
     use std::fs;
     use tempfile::TempDir;
-    use crate::init::setup::{patch_regripper_plugins, repo_dir_name};
+    use crate::init::setup::{patch_regripper_linux, patch_regripper_plugins, repo_dir_name};
 
     const UNPATCHED: &str = r#"
 		while($tag) {
@@ -38,6 +38,45 @@ mod tests {
         let msgs = patch_regripper_plugins(dir.path());
         assert!(msgs.iter().any(|m| m.starts_with("Already patched:")));
         assert_eq!(fs::read_to_string(&f).unwrap(), out);
+    }
+
+    /// Test registry data is no longer used as a sprintf format, and a re-run changes nothing
+    #[test]
+    fn test_patch_regripper_plugins_fixes_formats() {
+        let dir = TempDir::new().unwrap();
+        let clsid = dir.path().join("clsid.pl");
+        let netlogon = dir.path().join("netlogon.pl");
+        fs::write(&clsid, r#"
+	::rptMsg(sprintf "%-20s %-30s",::getDateFromEpoch($s->get_timestamp())."Z",$name);
+	::rptMsg(sprintf "%-20s  ".$name."\\InprocServer32: ".$proc, ::getDateFromEpoch($s->get_subkey("InprocServer32")->get_timestamp())."Z");
+"#).unwrap();
+        fs::write(&netlogon, r#"	::rptMsg(sprintf "%-35s  $data",$name);"#).unwrap();
+
+        let msgs = patch_regripper_plugins(dir.path());
+        assert_eq!(msgs.iter().filter(|m| m.starts_with("Patched:")).count(), 2);
+        assert_eq!(fs::read_to_string(&clsid).unwrap(), r#"
+	::rptMsg(sprintf "%-20s %-30s",::getDateFromEpoch($s->get_timestamp())."Z",$name);
+	::rptMsg(sprintf("%-20s  %s", ::getDateFromEpoch($s->get_subkey("InprocServer32")->get_timestamp())."Z", $name."\\InprocServer32: ".$proc));
+"#);
+        assert_eq!(fs::read_to_string(&netlogon).unwrap(), r#"	::rptMsg(sprintf("%-35s  %s",$name,$data));"#);
+
+        let msgs = patch_regripper_plugins(dir.path());
+        assert!(msgs.iter().all(|m| m.starts_with("Already patched:")));
+    }
+
+    /// Test a folder that is a link to another is patched once
+    #[cfg(unix)]
+    #[test]
+    fn test_patch_regripper_linux_links() {
+        let dir = TempDir::new().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("shellbags.pl"), UNPATCHED).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let msgs = patch_regripper_linux(&[&link, &real, &dir.path().join("nope")]);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].starts_with("Patched:"));
+        assert!(patch_regripper_linux(&[&dir.path().join("nope")])[0].starts_with("No regripper"));
     }
 
     /// Test a missing plugin directory is reported, not a panic
