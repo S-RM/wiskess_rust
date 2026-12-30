@@ -52,6 +52,8 @@ The setup will install tools needed by WISKESS on the operating system and under
 
 You can check if setup has completed successfully with the command: `wiskess_rust.exe setup -c`
 
+Setup also fixes faults in the RegRipper plugins: endless loops on malformed shell items, and paths such as `%systemroot%` printed as `ystemroot%`. On Linux, an apt upgrade of regripper puts the faults back. Fix them again with `sudo wiskess_rust setup --patch-regripper`
+
 # Wiskess Web UI `wiskess_rust.exe gui`
 This command will launch the Web user interface. This is still WIP, where currently you can submit two commands to wiskess, including:
 * a single data source - using the main wiskess module

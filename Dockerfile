@@ -2,7 +2,7 @@
 
 # ----------- Stage 1: Rust Builder -----------
 # Compiles the Rust application
-FROM rust:1.83-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS builder
 WORKDIR /usr/src/app
 ARG BINARY_NAME=wiskess_rust
 COPY Cargo.toml Cargo.lock ./
@@ -237,6 +237,9 @@ RUN --mount=type=secret,id=git_token,target=/run/secrets/git_token \
 # Copy the compiled Rust binary
 COPY --from=builder /usr/src/app/target/release/${BINARY_NAME} /usr/local/bin/${BINARY_NAME}
 RUN chmod +x /usr/local/bin/${BINARY_NAME}
+
+# Fix the RegRipper plugins installed above, as setup does: endless loops and garbled paths
+RUN /usr/local/bin/${BINARY_NAME} --tool-path ${TOOL_PATH} setup --patch-regripper
 
 # --- Final Configuration ---
 # Ensure all of /app is owned by app user (redundant with mkdir but safe)

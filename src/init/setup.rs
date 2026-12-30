@@ -252,35 +252,8 @@ pub fn setup_linux(v: bool, github_token: String, tool_path: &Path, update: bool
         outmsg.push_str(&output_script(v, code, output, error));
     }
 
-    // shellbags.pl, shellbags_tln.pl and comdlg32.pl scan a shell item byte by byte for the
-    // 0xbeef extension block (and the NUL ending the short name) with no end-of-data check,
-    // so a malformed item spins at 100% CPU forever. Bound each scan to the item length.
-    // Idempotent - patched loops no longer match. Re-run setup after an apt upgrade of regripper.
     prog_spin_msg(&pb3, "Patching regripper plugins".to_string());
-    let (code, output, error) = run_script::run_script!(
-        r##"
-         patch_expr='
-         s/while\s*\(\$tag\)\s*\{(\s*if \(unpack\("v",substr\(\$data,\$ofs \+ \$cnt,2\)\) == 0xbeef\))/while (\$tag && \$ofs + \$cnt + 2 <= length(\$data)) {$1/g;
-         s/while\s*\(\$tag\)\s*\{(\s*if \(unpack\("v",substr\(\$data,\$ofs,2\)\) == 0xbeef\))/while (\$tag && \$ofs + 2 <= length(\$data)) {$1/g;
-         s/while\s*\(\$tag\)\s*\{(\s*my \$s = substr\(\$data,\$ofs_shortname \+ \$cnt,1\);)/while (\$tag && \$ofs_shortname + \$cnt < length(\$data)) {$1/g;
-         '
-         seen=""
-         for d in /usr/share/regripper/plugins /usr/lib/regripper/plugins; do
-             [ -d "$d" ] || continue
-             real=$(readlink -f "$d")
-             case " $seen " in *" $real "*) continue ;; esac
-             seen="$seen $real"
-             for f in shellbags.pl shellbags_tln.pl comdlg32.pl; do
-                 [ -f "$real/$f" ] || continue
-                 perl -0pi -e "$patch_expr" "$real/$f" && echo "Patched: $real/$f"
-             done
-         done
-         [ -n "$seen" ] || echo "No regripper plugin directory found"
-         "##,
-         &vec![],
-         &options
-    ).unwrap();
-    outmsg.push_str(&output_script(v, code, output, error));
+    outmsg.push_str(&output_script(v, 0, patch_regripper(tool_path).join("\n"), String::new()));
 
     prog_spin_msg(&pb2, "Installing Python packages...".to_string());
     let (code, output, error) = run_script::run_script!(
@@ -629,10 +602,8 @@ pub fn setup_win(v: bool, github_token: String, tool_path: &Path, update: bool) 
         file_ops::log_msg(&setup_log_path, output_script(v, 0, git_clone_or_pull(repo, update), String::new()));
     }
 
-    // same shellbags/comdlg32 infinite-loop patch as setup_linux, done in Rust as perl is not on Windows
     prog_spin_msg(&pb3, "Patching regripper plugins".to_string());
-    let plugin_dir = tool_path.join("RegRipper3.0").join("plugins");
-    file_ops::log_msg(&setup_log_path, patch_regripper_plugins(&plugin_dir).join("\n"));
+    file_ops::log_msg(&setup_log_path, patch_regripper(tool_path).join("\n"));
 
     prog_spin_stop(&pb3, "".to_string());
 
@@ -702,7 +673,8 @@ fn git_clone_or_pull(repo: &str, update: bool) -> String {
     } else if update {
         // undo the wiskess plugin patches so the pull can't conflict, they are re-applied after
         if dir.eq_ignore_ascii_case("RegRipper3.0") {
-            cmds.push(vec!["-C", &dir, "checkout", "--", "plugins/shellbags.pl", "plugins/shellbags_tln.pl", "plugins/comdlg32.pl"]);
+            cmds.push(vec!["-C", &dir, "checkout", "--", "plugins/shellbags.pl", "plugins/shellbags_tln.pl", "plugins/comdlg32.pl",
+                "plugins/clsid.pl", "plugins/netlogon.pl"]);
         }
         cmds.push(vec!["-C", &dir, "pull", "--ff-only"]);
     } else {
@@ -721,9 +693,38 @@ fn git_clone_or_pull(repo: &str, update: bool) -> String {
     out
 }
 
-/// Bound the 0xbeef / short name scans in shellbags.pl, shellbags_tln.pl and comdlg32.pl to the
-/// shell item length, so a malformed item can't spin rip at 100% CPU forever. Mirrors the perl
-/// patch in setup_linux. Idempotent - patched loops no longer match. Returns a log line per file.
+/// Patch the regripper plugins where setup installs them. Run it again after an apt upgrade of
+/// regripper, which puts the unpatched plugins back: `wiskess_rust setup --patch-regripper`
+pub fn patch_regripper(tool_path: &Path) -> Vec<String> {
+    if cfg!(windows) {
+        patch_regripper_plugins(&tool_path.join("RegRipper3.0").join("plugins"))
+    } else {
+        patch_regripper_linux(&[
+            Path::new("/usr/share/regripper/plugins"),
+            Path::new("/usr/lib/regripper/plugins"),
+        ])
+    }
+}
+
+/// Patch each of the folders regripper can be installed to on Linux. One can be a link to
+/// another, so each real folder is patched once.
+pub fn patch_regripper_linux(plugin_dirs: &[&Path]) -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = plugin_dirs.iter().filter_map(|d| d.canonicalize().ok()).collect();
+    dirs.sort();
+    dirs.dedup();
+    if dirs.is_empty() {
+        return vec!["No regripper plugin directory found".to_string()];
+    }
+    dirs.iter().flat_map(|d| patch_regripper_plugins(d)).collect()
+}
+
+/// Fix two faults in the regripper plugins:
+/// - shellbags.pl, shellbags_tln.pl and comdlg32.pl scan a shell item for the 0xbeef extension
+///   block, or the end of the short name, with no end-of-data check, so a malformed item spins rip
+///   at 100% CPU forever. Bound each scan to the item length.
+/// - clsid.pl and netlogon.pl use registry data as a sprintf format, so %systemroot% is printed as
+///   ystemroot% and %ProgramFiles% as a memory address. Print the data as it is.
+/// Idempotent - patched lines no longer match. Returns a log line per file.
 pub fn patch_regripper_plugins(plugin_dir: &Path) -> Vec<String> {
     let patches = [
         (r#"while\s*\(\$tag\)\s*\{(\s*if \(unpack\("v",substr\(\$data,\$ofs \+ \$cnt,2\)\) == 0xbeef\))"#,
@@ -732,12 +733,16 @@ pub fn patch_regripper_plugins(plugin_dir: &Path) -> Vec<String> {
          "while ($$tag && $$ofs + 2 <= length($$data)) {${1}"),
         (r#"while\s*\(\$tag\)\s*\{(\s*my \$s = substr\(\$data,\$ofs_shortname \+ \$cnt,1\);)"#,
          "while ($$tag && $$ofs_shortname + $$cnt < length($$data)) {${1}"),
+        (r#"sprintf "%-20s  "\.(\$name\.[^,\r\n]+), (::\w+\([^\r\n]+\)\."Z")\);"#,
+         r#"sprintf("%-20s  %s", ${2}, ${1}));"#),
+        (r#"sprintf "%-35s  \$data",\$name\);"#,
+         r#"sprintf("%-35s  %s",$$name,$$data));"#),
     ];
     if !plugin_dir.is_dir() {
         return vec![format!("No regripper plugin directory found: {}", plugin_dir.display())];
     }
     let mut msgs = vec![];
-    for f in ["shellbags.pl", "shellbags_tln.pl", "comdlg32.pl"] {
+    for f in ["shellbags.pl", "shellbags_tln.pl", "comdlg32.pl", "clsid.pl", "netlogon.pl"] {
         let path = plugin_dir.join(f);
         // plugins can contain non-utf8 bytes, so patch as bytes
         let Ok(data) = std::fs::read(&path) else { continue };

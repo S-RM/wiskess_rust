@@ -48,6 +48,9 @@ enum Commands {
         /// Update tools already installed: newer github releases, git pull of cloned repos and package upgrades
         #[arg(short, long, action = ArgAction::SetTrue)]
         update: bool,
+        /// Only patch the installed RegRipper plugins, i.e. after an apt upgrade of regripper
+        #[arg(short, long, action = ArgAction::SetTrue)]
+        patch_regripper: bool,
     },
     /// launch the webui
     Gui {},
@@ -241,8 +244,15 @@ fn main() {
             github_token,
             verbose,
             check_install,
-            update
+            update,
+            patch_regripper
         } => {
+            if patch_regripper {
+                let msgs = setup::patch_regripper(&tool_path);
+                println!("{}", msgs.join("\n"));
+                // fail, so an image build stops rather than shipping the unpatched plugins
+                exit(msgs.iter().any(|m| !m.starts_with("Patched") && !m.starts_with("Already patched")) as i32);
+            }
             if !check_install {
                 // check the github_token is set, matches the regex and is accepted by the GitHub API
                 let github_token = setup::ensure_valid_github_token(github_token, silent);
