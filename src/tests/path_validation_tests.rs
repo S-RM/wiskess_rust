@@ -145,6 +145,28 @@ mod tests {
         assert!(collection.to_str().unwrap().contains("uploads"));
     }
 
+    /// Test a wildcard path is found whatever the case of its plain names, below a folder with
+    /// brackets in its name, and that a tool is given the names as they are on disk
+    #[test]
+    fn test_wildcard_path_any_case() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("[root]");
+        for (user, folder) in [("a.example", "PSReadline"), ("b.example", "PSReadLine")] {
+            let dir = root.join("users").join(user).join("AppData").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ConsoleHost_history.txt"), b"whoami\n").unwrap();
+        }
+        let wanted = format!("{}/Users/*/AppData/PSReadLine/consolehost_history.txt", root.display());
+        let mut found = paths::glob_any_case(&wanted);
+        found.sort();
+        assert_eq!(found, vec![
+            root.join("users/a.example/AppData/PSReadline/ConsoleHost_history.txt"),
+            root.join("users/b.example/AppData/PSReadLine/ConsoleHost_history.txt"),
+        ]);
+        assert!(paths::glob_any_case(&format!("{}/Users/*/nothing.txt", root.display())).is_empty());
+        assert!(paths::glob_any_case(&format!("{}/none/*/x", root.display())).is_empty());
+    }
+
     /// Test that find_case_insensitive resolves a path when the requested casing
     /// differs from the actual filename casing on the filesystem.
     /// On Linux this exercises the real case-insensitive lookup; on Windows the
